@@ -6,6 +6,8 @@ from llm import PRESETS, ollama_available
 from profile_builder import build_profile
 from discover import country_codes, search_works, build_professor_table
 from match import rank
+from draft_email import draft
+import email_sender as es
 
 st.set_page_config(page_title="PhD Supervisor Finder", layout="wide")
 st.title("PhD supervisor finder")
@@ -13,6 +15,7 @@ st.caption("Free tool. It suggests researchers from the public OpenAlex database
            "Always verify openings and eligibility on the official university page.")
 
 local_ok = ollama_available()
+st.session_state.setdefault("settings", {})
 
 with st.sidebar:
     st.header("AI engine")
@@ -28,6 +31,7 @@ with st.sidebar:
         settings["api_key"] = st.text_input("Your free API key", type="password",
                                             help="Used only in this session. Never stored by this app.")
         st.caption("Get a free key from your provider's website (Groq, Google AI Studio or OpenRouter).")
+    st.session_state["settings"] = settings
     rank_mode = "local" if settings["engine"] == "local" else "tfidf"
     email = st.text_input("Your email (OpenAlex asks for a contact)", "")
 
@@ -47,7 +51,7 @@ with st.sidebar:
     top_n = st.slider("Show top N professors", 10, 200, 50)
 
 st.header("1. Your background")
-background = st.text_area("Paste your background (degrees, experience, research interests)", height=180,
+background = st.text_area("Paste your background (degrees, experience, research interests)", height=180, key="bg",
                           placeholder="e.g. MA Public Administration, UGC-NET qualified, BSc Chemistry, "
                                       "Hindi content writing, interested in cognitive language science...")
 if st.button("Build my profile"):
@@ -111,3 +115,64 @@ if ranked is not None:
     st.write("Exams you listed:", ", ".join(st.session_state.get("exams", [])) or "none")
     st.download_button("Download shortlist (CSV)",
                        ranked.head(top_n).drop(columns=["abstracts"]).to_csv(index=False), "shortlist.csv")
+
+
+# ---------------- Step 3: write and send ----------------
+if ranked is not None:
+    st.header("3. Write and send")
+    opts = [f"{r.author} ({r.university})" for r in ranked.head(top_n).itertuples()]
+    i = st.selectbox("Professor", range(len(opts)), format_func=lambda k: opts[k])
+    row = ranked.iloc[i]
+    paper = st.selectbox("Paper to mention (real paper from OpenAlex)", row["papers"])
+    st.caption("Find the professor's email on their official university page. "
+               "Only use addresses that are publicly listed there.")
+    to_addr = st.text_input("Professor's email", key="to_addr")
+    my_name = st.text_input("Your name", key="my_name")
+
+    def make_draft():
+        try:
+            d = draft(st.session_state.my_name, st.session_state.get("bg", ""),
+                      row["author"], row["university"], paper, st.session_state["settings"])
+            st.session_state["subject"], st.session_state["body"] = d["subject"], d["body"]
+            st.session_state["draft_err"] = ""
+        except Exception as e:
+            st.session_state["draft_err"] = str(e)
+
+    st.button("Write a first draft with AI", on_click=make_draft)
+    if st.session_state.get("draft_err"):
+        st.error(st.session_state["draft_err"])
+    st.text_input("Subject", key="subject")
+    st.text_area("Email body (edit freely, or write your own from scratch)", height=260, key="body")
+    st.warning("Read the email carefully. Check that it states nothing untrue about you or the professor's work.")
+
+    subject, body = st.session_state.get("subject", ""), st.session_state.get("body", "")
+    ready = es.valid_email(to_addr) and subject.strip() and body.strip()
+
+    st.subheader("Send")
+    if ready:
+        st.link_button("Open in my Gmail (safest: you attach the resume and press Send)",
+                       es.gmail_compose_link(to_addr, subject, body))
+    if local_ok:
+        with st.expander("Send directly from this app (runs on your own PC only)"):
+            st.caption("Needs Gmail 2-Step Verification and an App Password "
+                       "(myaccount.google.com/apppasswords). Your normal Gmail password will not work.")
+            sender = st.text_input("Your Gmail address", key="sender")
+            app_pw = st.text_input("Gmail App Password", type="password", key="app_pw")
+            resume = st.file_uploader("Attach resume (PDF)", type=["pdf"])
+            used = es.sent_today()
+            st.write(f"Sent today: {used} of {es.DAILY_LIMIT}")
+            if ready and es.already_sent(to_addr):
+                st.warning("You already emailed this address. Avoid sending twice.")
+            ok = st.checkbox(f"I have read this email and want to send it to {to_addr or '...'}")
+            can_send = bool(ready and ok and sender and app_pw and used < es.DAILY_LIMIT)
+            if st.button("Send now", disabled=not can_send):
+                try:
+                    att = (resume.name, resume.getvalue()) if resume else None
+                    es.send_via_gmail(sender, app_pw, to_addr, subject, body, att)
+                    es.log_send(to_addr, subject, row["author"], row["university"])
+                    st.success("Sent and logged in data/sent_log.csv")
+                except Exception as e:
+                    st.error(f"Could not send: {e}")
+    else:
+        st.caption("Direct sending is turned off in the online version so nobody types a Gmail password "
+                   "into a website. Use the Gmail button above, or run the app on your own PC.")
