@@ -1,0 +1,2 @@
+# extra packages only for running with Ollama on your own PC
+ollama
