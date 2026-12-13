@@ -23,6 +23,26 @@ QUICK = {"None": 0, "Top 5": 5, "Top 10": 10, "Top 20": 20, "Top 50": 50, "Top 1
 CACHE_FILE = os.path.join("data", "email_cache.json")
 ss = st.session_state
 
+FREE_AI_PER_DAY = 5  # AI actions per account per day on your shared key
+QUOTA_MSG = ("You've used today's free AI actions. Add your own free Groq key in the sidebar "
+             "to keep going, or come back tomorrow.")
+
+
+def _shared_groq_key():
+    try:
+        return st.secrets["GROQ_API_KEY"]
+    except Exception:
+        return ""
+
+
+def ai_allowed() -> bool:
+    return ss["settings"].get("mode") != "blocked"
+
+
+def note_ai_use():
+    if ss["settings"].get("mode") == "shared":
+        store.log_ai_use(ss["user"])
+
 
 def pkey(author, univ):
     return f"{author}|{univ}".strip().lower()
@@ -127,7 +147,11 @@ def _fill_background():
         if not texts:
             ss["doc_msg"] = ("error", "Upload a resume or statement of purpose first.")
             return
+        if not ai_allowed():
+            ss["doc_msg"] = ("error", QUOTA_MSG)
+            return
         ss["bg"] = summarize_documents(texts, ss["settings"])
+        note_ai_use()
         if ss.get("user"):
             store.save_background(ss["user"], ss["bg"])  # keeps the summary on the profile
         ss["doc_msg"] = ("ok", "Background filled from your documents and saved to your profile.")
@@ -160,9 +184,23 @@ with st.sidebar:
         settings["base_url"] = base
         settings["model"] = st.text_input("Model name", default_model,
                                           help="Free model names change. Check your provider's current free model.")
-        settings["api_key"] = st.text_input("Your free API key", type="password",
-                                            help="Used only in this session. Never stored by this app.")
+        own_key = st.text_input("Your own free API key (optional, no daily limit)", type="password",
+                                help="Used only in this session. Never stored by this app.")
+        shared_key = _shared_groq_key() if provider == "Groq" else ""
+        left = max(0, FREE_AI_PER_DAY - store.ai_used_today(user))
+        if own_key.strip():
+            settings["api_key"], settings["mode"] = own_key.strip(), "own"
+        elif shared_key and left > 0:
+            settings["api_key"], settings["mode"] = shared_key, "shared"
+        else:
+            settings["api_key"], settings["mode"] = "", "blocked"
+        if settings["mode"] == "shared":
+            st.caption(f"Free AI actions left today: {left} of {FREE_AI_PER_DAY}")
+        elif settings["mode"] == "own":
+            st.caption("Using your own key. No daily limit here.")
         st.caption("Get a free key from your provider's website (Groq, Google AI Studio or OpenRouter).")
+    else:
+        settings["mode"] = "local"
     ss["settings"] = settings
     rank_mode = "local" if settings["engine"] == "local" else "tfidf"
 
@@ -206,10 +244,13 @@ background = st.text_area("Your background (filled from your documents, or type 
 if st.button("Build my profile"):
     if not background.strip():
         st.warning("Please add your background first, or upload your documents.")
+    elif not ai_allowed():
+        st.error(QUOTA_MSG)
     else:
         try:
             with st.spinner("Reading your background..."):
                 ss["profile"] = build_profile(background, settings)
+            note_ai_use()
         except Exception as e:
             st.error(str(e))
 
@@ -370,6 +411,8 @@ if ranked is not None:
         if st.button("Write a first draft with AI", key=f"draft_{k}"):
             if not my_name.strip():
                 st.warning("Enter your name first.")
+            elif not ai_allowed():
+                st.error(QUOTA_MSG)
             else:
                 try:
                     with st.spinner("Drafting..."):
@@ -377,6 +420,7 @@ if ranked is not None:
                                   paper, ss["settings"], att_labels)
                     ss[f"subj_{k}"] = d["subject"]
                     ss[f"body_{k}"] = d["body"]
+                    note_ai_use()
                 except Exception as e:
                     st.error(f"Draft failed: {e}")
 
