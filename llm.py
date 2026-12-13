@@ -7,7 +7,7 @@ from config import LOCAL_CHAT_MODEL
 # Base URL + a default model name. Free-tier model names change over time,
 # so the model name is editable in the app sidebar.
 PRESETS = {
-    "Groq": ("https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
+    "Groq": ("https://api.groq.com/openai/v1", "openai/gpt-oss-20b"),
     "Google Gemini": ("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.0-flash"),
     "OpenRouter": ("https://openrouter.ai/api/v1", "meta-llama/llama-3.3-70b-instruct:free"),
 }

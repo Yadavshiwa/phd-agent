@@ -8,7 +8,8 @@ Rules:
 - Mention the paper by its exact title and say in general terms why it connects to the applicant's interests.
 - Ask whether the professor is accepting PhD students for the coming cycle, and whether they would be
   open to a short conversation.
-- Say the resume is attached.
+- ATTACHED DOCUMENTS: {attachments}. If this is not "none", say in one sentence that these documents are
+  attached. If it is "none", do not mention any attachment.
 - Plain text. Sign off with the applicant name given (or [Your name] if none).
 Return ONLY JSON with keys "subject" and "body".
 
@@ -19,7 +20,9 @@ PAPER TITLE: {paper}
 """
 
 
-def draft(name, background, prof, univ, paper, settings) -> dict:
-    out = chat_json(PROMPT.format(name=name or "[Your name]", background=background,
-                                  prof=prof, univ=univ, paper=paper), settings)
+def draft(name, background, prof, univ, paper, settings, attachments=()) -> dict:
+    att = ", ".join(attachments) if attachments else "none"
+    out = chat_json(PROMPT.format(name=name or "[Your name]",
+                                  background=background or "(not provided)",
+                                  prof=prof, univ=univ, paper=paper, attachments=att), settings)
     return {"subject": out.get("subject", ""), "body": out.get("body", "")}
