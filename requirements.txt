@@ -6,3 +6,4 @@ scikit-learn
 ddgs
 pypdf
 python-docx
+gspread

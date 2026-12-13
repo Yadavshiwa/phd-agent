@@ -1,4 +1,4 @@
-"""PhD supervisor finder (works on your PC or on Streamlit Community Cloud)."""
+"""PhD supervisor finder with user accounts (works on your PC or on Streamlit Community Cloud)."""
 import json
 import os
 
@@ -13,12 +13,11 @@ from match import rank
 from draft_email import draft
 from email_lookup import find_professor_emails
 from resume_reader import extract_text, summarize_documents
+import auth
+import store
 import email_sender as es
 
 st.set_page_config(page_title="PhD Supervisor Finder", layout="wide")
-st.title("PhD supervisor finder")
-st.caption("Free tool. It suggests researchers from the public OpenAlex database. "
-           "Always verify openings and eligibility on the official university page.")
 
 QUICK = {"None": 0, "Top 5": 5, "Top 10": 10, "Top 20": 20, "Top 50": 50, "Top 100": 100, "All": 10**6}
 CACHE_FILE = os.path.join("data", "email_cache.json")
@@ -43,14 +42,67 @@ def save_cache():
         with open(CACHE_FILE, "w", encoding="utf-8") as f:
             json.dump(ss["emails"], f, ensure_ascii=False, indent=1)
     except OSError:
-        pass  # some hosts are read-only; the cache then lasts for this session only
+        pass
 
 
 ss.setdefault("settings", {})
-ss.setdefault("emails", load_cache())  # professor key -> {"email", "source"}
-ss.setdefault("picked", set())         # professor keys ticked for emailing
-ss.setdefault("editor_v", 0)           # bump to reset the table's tick boxes
-ss.setdefault("docs", {})              # "resume" / "sop" -> (filename, bytes)
+ss.setdefault("emails", load_cache())  # professor -> {"email", "source"}; shared, public data
+ss.setdefault("picked", set())
+ss.setdefault("editor_v", 0)
+ss.setdefault("docs", {})              # uploaded resume/SOP: this browser session only
+
+
+def _start_session(u):
+    ss["user"] = u["email"].strip().lower()
+    ss["user_name"] = u.get("name", "")
+    ss["bg"] = u.get("background", "")
+    st.rerun()
+
+
+def login_gate():
+    """Shows login / one-time signup. Stops the page until the person is logged in."""
+    if ss.get("user"):
+        return
+    st.title("PhD supervisor finder")
+    st.caption("Create your profile once. Your sent-email history is saved to your own account.")
+    tab_in, tab_up = st.tabs(["Log in", "Create profile (one time)"])
+    with tab_in:
+        with st.form("login_form"):
+            e = st.text_input("Email (this is your username)")
+            p = st.text_input("Password", type="password")
+            go = st.form_submit_button("Log in")
+        if go:
+            u = store.get_user(e)
+            if u and auth.check_password(p, u.get("salt", ""), u.get("pw_hash", "")):
+                _start_session(u)
+            else:
+                st.error("Email or password is wrong.")
+    with tab_up:
+        with st.form("signup_form"):
+            n = st.text_input("Your name")
+            e2 = st.text_input("Email (this is your username)")
+            p2 = st.text_input("Password (at least 8 characters)", type="password")
+            p3 = st.text_input("Repeat password", type="password")
+            make = st.form_submit_button("Create profile")
+        if make:
+            problems = []
+            if not n.strip():
+                problems.append("your name")
+            if not auth.valid_email(e2):
+                problems.append("a valid email")
+            if len(p2) < 8:
+                problems.append("a password of at least 8 characters")
+            if p2 != p3:
+                problems.append("matching passwords")
+            if problems:
+                st.error("Please fix: " + ", ".join(problems) + ".")
+            elif store.get_user(e2):
+                st.error("An account with this email already exists. Log in instead.")
+            else:
+                salt, digest = auth.hash_password(p2)
+                store.create_user(e2, n, salt, digest)
+                _start_session(store.get_user(e2))
+    st.stop()
 
 
 def _quick_select():
@@ -76,14 +128,28 @@ def _fill_background():
             ss["doc_msg"] = ("error", "Upload a resume or statement of purpose first.")
             return
         ss["bg"] = summarize_documents(texts, ss["settings"])
-        ss["doc_msg"] = ("ok", "Background filled from your documents. Check it and edit if needed.")
+        if ss.get("user"):
+            store.save_background(ss["user"], ss["bg"])  # keeps the summary on the profile
+        ss["doc_msg"] = ("ok", "Background filled from your documents and saved to your profile.")
     except Exception as e:
         ss["doc_msg"] = ("error", f"Could not read your documents: {e}")
 
 
+# ---------------- Login ----------------
+login_gate()
+user = ss["user"]
+
 # ---------------- Sidebar ----------------
 local_ok = ollama_available()
 with st.sidebar:
+    st.header("Your account")
+    st.write(f"Logged in as **{ss.get('user_name') or user}**")
+    st.caption(user)
+    if st.button("Log out"):
+        for k in ("user", "user_name", "bg", "profile", "ranked", "docs"):
+            ss.pop(k, None)
+        st.rerun()
+
     st.header("AI engine")
     options = (["Local (Ollama on this PC)"] if local_ok else []) + ["Online (free API key)"]
     engine_choice = st.radio("Use", options)
@@ -99,7 +165,6 @@ with st.sidebar:
         st.caption("Get a free key from your provider's website (Groq, Google AI Studio or OpenRouter).")
     ss["settings"] = settings
     rank_mode = "local" if settings["engine"] == "local" else "tfidf"
-    email = st.text_input("Your email (OpenAlex asks for a contact; also the sender)", key="my_email")
 
     st.header("Filters")
     regions = st.multiselect("Where do you want to apply?", REGIONS, default=REGIONS)
@@ -116,18 +181,10 @@ with st.sidebar:
     pages = st.slider("Search depth (pages per country)", 1, 5, 1)
     top_n = st.slider("Show top N professors", 10, 200, 50, key="top_n")
 
-    st.header("Sent-mail record")
-    st.caption("On Streamlit Cloud, files reset when the app restarts. Download the log regularly "
-               "and restore it here if needed.")
-    st.download_button("Download sent log (CSV)", es.log_bytes(), "sent_log.csv")
-    restore = st.file_uploader("Restore a sent log (CSV)", type=["csv"], key="restore")
-    if restore is not None and st.button("Restore this log"):
-        st.success(f"Restored. {es.restore_log(restore.getvalue())} records in total.")
-
 # ---------------- 1. Background ----------------
 st.header("1. Your background")
 st.caption("Upload your resume and/or statement of purpose and the background is filled in for you. "
-           "Both uploads are optional.")
+           "Both uploads are optional. Files are used only in this session and are not stored.")
 u1, u2 = st.columns(2)
 resume_up = u1.file_uploader("Resume / CV (PDF or DOCX)", type=["pdf", "docx"], key="up_resume")
 sop_up = u2.file_uploader("Statement of purpose (PDF or DOCX)", type=["pdf", "docx"], key="up_sop")
@@ -181,7 +238,7 @@ if prof:
             frames = []
             bar = st.progress(0.0, text="Searching OpenAlex...")
             for i, q in enumerate(keywords):
-                frames.append(search_works(q, codes, from_year, pages, email))
+                frames.append(search_works(q, codes, from_year, pages, user))
                 bar.progress((i + 1) / len(keywords), text=f"Searched: {q}")
             raw = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
             table = build_professor_table(raw)
@@ -201,6 +258,9 @@ if ranked is not None:
         st.info("Online mode ranks by keyword overlap, so scores are relative (the best match is about 10). "
                 "Run the app on your own PC with Ollama for deeper semantic matching.")
 
+    # This account's own sent records only.
+    my_sent = store.sender_rows(user)
+
     shown = ranked.head(top_n).reset_index(drop=True)
     keys = [pkey(r["author"], r["university"]) for _, r in shown.iterrows()]
 
@@ -208,12 +268,12 @@ if ranked is not None:
     q1, q2 = st.columns([1, 3])
     q1.selectbox("Quick select", list(QUICK), key="quick", on_change=_quick_select)
     q2.caption("Tick rows yourself, or use Quick select. The 'emailed' column shows when you last "
-               "wrote to each person, so nobody gets a second email by mistake.")
+               "wrote to each person.")
 
     rows = []
     for k, (_, r) in zip(keys, shown.iterrows()):
         em = ss["emails"].get(k, {}).get("email", "")
-        days = es.days_since_sent(r["author"], r["university"], em)
+        days = store.days_since(my_sent, r["author"], r["university"], em)
         rows.append({
             "select": k in ss["picked"],
             "emailed": "" if days is None else ("✅ today" if days == 0 else f"✅ {days} days ago"),
@@ -254,7 +314,7 @@ if ranked is not None:
         if not failed:
             st.rerun()
     st.caption("Emails come from public pages and are not always found. Check each one on the "
-               "official faculty page. Delete data/email_cache.json to search again.")
+               "official faculty page.")
 
     st.write("Exams you listed:", ", ".join(ss.get("exams", [])) or "none")
     st.download_button("Download shortlist (CSV)",
@@ -271,7 +331,7 @@ if ranked is not None:
         info = []
         for k, r in sel:
             em = ss["emails"].get(k, {}).get("email", "")
-            info.append((k, r, es.days_since_sent(r["author"], r["university"], em)))
+            info.append((k, r, store.days_since(my_sent, r["author"], r["university"], em)))
         fresh = [x for x in info if x[2] is None]
         ordered = fresh + [x for x in info if x[2] is not None]
         st.write(f"Selected: {len(info)} · not yet emailed: {len(fresh)} · "
@@ -306,7 +366,7 @@ if ranked is not None:
             attachments.append(ss["docs"]["sop"])
             att_labels.append("statement of purpose")
 
-        my_name = st.text_input("Your name", key="my_name")
+        my_name = st.text_input("Your name", value=ss.get("user_name", ""), key="my_name")
         if st.button("Write a first draft with AI", key=f"draft_{k}"):
             if not my_name.strip():
                 st.warning("Enter your name first.")
@@ -329,8 +389,8 @@ if ranked is not None:
         app_pw = st.text_input("Your Gmail App Password", type="password", key="app_pw",
                                help="Not your normal password. Create one at myaccount.google.com/apppasswords "
                                     "(needs 2-Step Verification). It is kept only in this browser session.")
-        used = es.sent_today()
-        st.caption(f"Sent today: {used} of {es.DAILY_LIMIT}")
+        used = store.sent_today(my_sent)
+        st.caption(f"Sent today from your account: {used} of {es.DAILY_LIMIT}")
 
         again = True
         if days is not None:
@@ -338,17 +398,17 @@ if ranked is not None:
             again = st.checkbox("I still want to send this one again", key=f"again_{k}")
         confirm = st.checkbox(f"I have read this email and want to send it to {to_addr or '...'}", key=f"ok_{k}")
 
-        ready = all([es.valid_email(email), app_pw, es.valid_email(to_addr), subj.strip(),
+        ready = all([auth.valid_email(user), app_pw, auth.valid_email(to_addr), subj.strip(),
                      body.strip(), confirm, again, used < es.DAILY_LIMIT])
         sent_ok = False
         if st.button("Send email", type="primary", disabled=not ready, key=f"send_{k}"):
             try:
                 with st.spinner("Sending..."):
-                    es.send_via_gmail(email.strip(), app_pw, to_addr, subj, body, attachments)
-                    es.log_send(to_addr, subj, row["author"], row["university"])
+                    es.send_via_gmail(user, app_pw, to_addr, subj, body, attachments)
+                    store.log_send(user, to_addr, subj, row["author"], row["university"])
                 sent_ok = True
             except Exception as e:
                 st.error(f"Could not send: {e}")
         if sent_ok:
-            ss["flash"] = f"Sent to {to_addr}. It is logged, so this professor is marked as emailed."
+            ss["flash"] = f"Sent to {to_addr}. It is saved to your account, so this professor is marked as emailed."
             st.rerun()
